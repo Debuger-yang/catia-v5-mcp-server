@@ -6,9 +6,47 @@ Create, open, save, close, and list documents (Part, Product, Drawing).
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 from catia_mcp.connection import CATIAConnection
+
+
+def describe(document) -> dict:
+    """Read identity and save state without activating the document."""
+    name = document.Name
+    try:
+        full_name = document.FullName
+    except Exception:
+        full_name = name
+    result = {"name": name, "full_name": full_name, "saved_to_disk": Path(full_name).is_absolute()}
+    for attribute, key in (("Saved", "saved"), ("ReadOnly", "read_only")):
+        try:
+            result[key] = bool(getattr(document, attribute))
+        except Exception:
+            result[key] = None
+    return result
+
+
+def document_list(documents, *, limit=None, include_type=False):
+    """Enumerate a COM collection once, preserving CATIA's order."""
+    count = documents.Count
+    end = count if limit is None else min(count, limit)
+    rows = []
+    for index in range(1, end + 1):
+        doc = documents.Item(index)
+        item = describe(doc)
+        if include_type:
+            item["type"] = "Other"
+            for interface, kind in (("Part", "CATPart"), ("Product", "CATProduct"), ("Sheets", "CATDrawing")):
+                try:
+                    getattr(doc, interface)
+                except Exception:
+                    continue
+                item["type"] = kind
+                break
+        rows.append(item)
+    return count, rows
 
 
 class DocumentTools:
@@ -214,25 +252,9 @@ class DocumentTools:
 
     def _list_documents(self) -> str:
         self.conn.ensure_connected()
-        docs = self.conn.documents
-        result = []
-        for i in range(1, docs.Count + 1):
-            doc = docs.Item(i)
-            doc_info = {
-                "name": doc.Name,
-                "path": doc.FullName if hasattr(doc, "FullName") else "unsaved",
-            }
-            # Detect document type
-            try:
-                _ = doc.Part
-                doc_info["type"] = "CATPart"
-            except Exception:
-                try:
-                    _ = doc.Product
-                    doc_info["type"] = "CATProduct"
-                except Exception:
-                    doc_info["type"] = "Other"
-            result.append(doc_info)
+        _, documents = document_list(self.conn.documents, include_type=True)
+        result = [{"name": item["name"], "path": item["full_name"], "type": item["type"]}
+                  for item in documents]
 
         if not result:
             return "No documents open in CATIA"
@@ -240,10 +262,8 @@ class DocumentTools:
 
     def _get_active_document_info(self) -> str:
         doc = self.conn.active_document
-        info: dict[str, Any] = {
-            "name": doc.Name,
-            "path": doc.FullName if hasattr(doc, "FullName") else "unsaved",
-        }
+        identity = describe(doc)
+        info: dict[str, Any] = {"name": identity["name"], "path": identity["full_name"]}
 
         # Try Part document
         try:

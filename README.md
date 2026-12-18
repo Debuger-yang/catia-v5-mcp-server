@@ -14,6 +14,8 @@ The first open-source MCP server for CATIA V5. Drive parametric CAD modeling, me
 
 ## What it does
 
+Install `.[batch]` and start `python -m catia_mcp --batch` for the [local batch operations](docs/catia-batch.md). This configuration exposes 121 tools. The existing `catia_new_drawing`, `catia_export` and `catia_list_documents` tools also accept batch options. The other six batch operations and four job controls have dedicated entries.
+
 This MCP server exposes **111 tools** that let an AI agent:
 
 - **Create and manage documents** — new Part, Product (assembly), open, save, close

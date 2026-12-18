@@ -17,6 +17,8 @@ from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, TextContent, Tool
 
 from catia_mcp.connection import CATIAConnection
+from catia_mcp.batch.coordination import acquire_session
+from catia_mcp.batch.definitions import MODES, extend_native, job_request
 from catia_mcp.results import operation_result
 from catia_mcp.tools.assembly import AssemblyTools
 from catia_mcp.tools.diagnostics import DiagnosticsTools
@@ -102,7 +104,7 @@ READ_ONLY_TOOLS = frozenset(
 
 
 class CATIAMCPServer:
-    def __init__(self, read_only: bool = False) -> None:
+    def __init__(self, read_only: bool = False, *, batch: bool = False) -> None:
         self.read_only = read_only
         self.server = Server("catia-v5-mcp")
         self.connection = CATIAConnection()
@@ -131,37 +133,76 @@ class CATIAMCPServer:
             self.measurement_tools,
             self.export_tools,
         ]
+        self.batch_tools = None
+        if batch:
+            from catia_mcp.batch.runner import BatchTools
+
+            self.batch_tools = BatchTools(read_only=read_only)
+            self._tool_modules.append(self.batch_tools)
         self._tool_router: dict[str, Any] = {}
         self._schemas: dict[str, dict] = {}
+        self._definitions: list[dict] = []
         for module in self._tool_modules:
             for definition in module.get_tool_definitions():
                 name = definition["name"]
                 if name in self._tool_router:
                     raise ValueError(f"Duplicate tool: {name}")
-                if read_only and name not in READ_ONLY_TOOLS:
+                if read_only and module is not self.batch_tools and name not in READ_ONLY_TOOLS:
                     continue
+                if self.batch_tools is not None:
+                    definition = extend_native(definition)
+                elif name in MODES:
+                    # Reject batch options on clients that did not enable batch.
+                    definition["inputSchema"]["additionalProperties"] = False
                 self._tool_router[name] = module
                 self._schemas[name] = definition["inputSchema"]
+                self._definitions.append(definition)
         self._setup_handlers()
 
     def _setup_handlers(self) -> None:
         @self.server.list_tools()
         async def handle_list_tools() -> list[Tool]:
-            return [
-                Tool(**definition)
-                for module in self._tool_modules
-                for definition in module.get_tool_definitions()
-                if definition["name"] in self._tool_router
-            ]
+            return [Tool(**definition) for definition in self._definitions]
 
         @self.server.call_tool(validate_input=False)
         async def handle_call_tool(name: str, arguments: dict[str, Any] | None) -> CallToolResult:
             return await self.call_tool(name, arguments or {})
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
-        future = asyncio.get_running_loop().run_in_executor(
-            self._executor, self._execute_tool, name, arguments
-        )
+        route = self._tool_router.get(name)
+        if self.batch_tools is not None and route is not None:
+            # Queue and poll on the server loop. The worker owns its own COM apartment.
+            try:
+                request = (name, arguments) if route is self.batch_tools else None
+                if name in MODES:
+                    validate(arguments, self._schemas[name])
+                    request = job_request(name, arguments)
+                if request is not None:
+                    response = await self.batch_tools.execute(*request)
+                    return structured_result({"ok": True, **response})
+            except PermissionError as exc:
+                return failure("ACCESS_DENIED", str(exc), "validate", False, name)
+            except ValidationError as exc:
+                return failure("INVALID_ARGUMENT", exc.message, "validate", False, name)
+            except (ValueError, FileNotFoundError) as exc:
+                return failure("INVALID_ARGUMENT", str(exc), "validate", False, name)
+            except Exception as exc:
+                logger.exception("CATIA batch request failed: %s", name)
+                return failure("BATCH_ERROR", str(exc), "execute", None, name)
+
+        # A cancelled MCP request can leave an STA call in flight. Tie the lease
+        # to the actual executor future, not to the lifetime of the waiting client.
+        lease = await acquire_session() if self.batch_tools is not None else None
+        try:
+            future = asyncio.get_running_loop().run_in_executor(
+                self._executor, self._execute_tool, name, arguments
+            )
+        except BaseException:
+            if lease is not None:
+                lease.close()
+            raise
+        if lease is not None:
+            future.add_done_callback(lambda _: lease.close())
         try:
             return await asyncio.shield(future)
         except asyncio.CancelledError:
@@ -216,6 +257,8 @@ class CATIAMCPServer:
 
     async def close(self) -> None:
         try:
+            if self.batch_tools is not None:
+                await self.batch_tools.close()
             await asyncio.get_running_loop().run_in_executor(
                 self._executor, self.connection.disconnect
             )
@@ -255,6 +298,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="CATIA V5 MCP server. Uses stdio by default; --http serves remote agents.",
     )
     parser.add_argument(
+        "--batch",
+        action="store_true",
+        help="Enable local CATIA jobs, including CATDrawing and TIFF generation (stdio only)",
+    )
+    parser.add_argument(
         "--http",
         action="store_true",
         help="Serve over Streamable HTTP at /mcp instead of stdio (remote agents, Mac clients)",
@@ -277,7 +325,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Expose only inspection and measurement tools; nothing can be created, "
         "modified, saved or exported (also: CATIA_MCP_READ_ONLY=1)",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.http and args.batch:
+        parser.error("--batch is available only on the local stdio transport")
+    return args
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -293,7 +344,7 @@ def main(argv: list[str] | None = None) -> None:
         check_bind(args.host, args.token)
         asyncio.run(CATIAMCPServer(args.read_only).run_http(args.host, args.port, args.token))
         return
-    asyncio.run(CATIAMCPServer(args.read_only).run())
+    asyncio.run(CATIAMCPServer(args.read_only, batch=args.batch).run())
 
 
 if __name__ == "__main__":

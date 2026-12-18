@@ -27,6 +27,19 @@ FORMAT_MAP = {
 }
 
 
+def export_document(document: Any, file_path: str, fmt: str | None = None) -> str:
+    """Use the same CATIA format mapping for interactive and private exports."""
+    fmt_key = (fmt if fmt is not None else os.path.splitext(file_path)[1].lstrip(".")).lower()
+    if fmt_key not in FORMAT_MAP:
+        supported = ", ".join(sorted(FORMAT_MAP))
+        raise ValueError(f"Unsupported export format: '{fmt_key}'. Supported: {supported}")
+    output_dir = os.path.dirname(file_path)
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+    document.ExportData(file_path, FORMAT_MAP[fmt_key])
+    return fmt_key
+
+
 class ExportTools:
     """Tools for exporting CATIA V5 data to external formats."""
 
@@ -142,27 +155,7 @@ class ExportTools:
 
     def _export(self, file_path: str, fmt: str | None = None) -> str:
         self.conn.ensure_connected()
-        doc = self.conn.active_document
-
-        # Determine format from extension if not specified
-        if fmt is None:
-            ext = os.path.splitext(file_path)[1].lstrip(".").lower()
-            fmt = ext
-
-        fmt_key = fmt.lower()
-        if fmt_key not in FORMAT_MAP:
-            supported = ", ".join(sorted(set(FORMAT_MAP.keys())))
-            raise ValueError(
-                f"Unsupported export format: '{fmt}'. Supported: {supported}"
-            )
-
-        # Ensure output directory exists
-        output_dir = os.path.dirname(file_path)
-        if output_dir and not os.path.exists(output_dir):
-            os.makedirs(output_dir, exist_ok=True)
-
-        # CATIA V5 export via SaveAs with format specification
-        doc.ExportData(file_path, FORMAT_MAP[fmt_key])
+        fmt_key = export_document(self.conn.active_document, file_path, fmt)
 
         size_info = ""
         if os.path.exists(file_path):

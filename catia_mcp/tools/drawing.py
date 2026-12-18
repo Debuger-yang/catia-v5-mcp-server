@@ -17,8 +17,9 @@ the next step.
 
 from __future__ import annotations
 
+import math
 import re
-from typing import Any
+from typing import Any, Literal, Sequence
 
 from catia_mcp.connection import CATIAConnection
 from catia_mcp.tools.measurement import read_measurable_array
@@ -34,6 +35,37 @@ _PLANE_VECTORS = {
     "yz": (0, 1, 0, 0, 0, 1),
     "zx": (0, 0, 1, 1, 0, 0),
 }
+
+
+def new_drawing(documents: Any) -> Any:
+    """Create an empty drawing. The caller owns its save and close policy."""
+    return documents.Add("Drawing")
+
+
+def add_model_view(
+    sheet: Any, model: Any, name: str, basis: Sequence[float], *,
+    projection: Literal["front", "face", "isometric"] = "front",
+    position: tuple[float, float] | None = None, angle_deg: float = 0,
+) -> Any:
+    """Project a document or body. Leave the updated view linked for the caller."""
+    if projection not in ("front", "face", "isometric") or len(basis) != 6:
+        raise ValueError("Expected a model projection with two 3D direction vectors")
+    axes = tuple(map(float, basis))
+    view = sheet.Views.Add(name)
+    behavior = view.GenerativeBehavior
+    behavior.Document = model
+    if projection == "face":
+        behavior.SetProjectionPlane(*axes)
+    elif projection == "isometric":
+        behavior.DefineIsometricView(*axes)
+    else:
+        behavior.DefineFrontView(*axes)
+    if position is not None:
+        view.x, view.y = position
+    if angle_deg:
+        view.Angle = math.radians(angle_deg)
+    behavior.Update()
+    return view
 
 
 class DraftingTools:
@@ -403,7 +435,7 @@ class DraftingTools:
 
     def _new_drawing(self) -> str:
         self.conn.ensure_connected()
-        drawing = self.conn.documents.Add("Drawing")
+        drawing = new_drawing(self.conn.documents)
         sheet = drawing.Sheets.ActiveSheet
         return (
             f"Drawing created: '{drawing.Name}' (active sheet '{sheet.Name}', "
@@ -463,14 +495,12 @@ class DraftingTools:
 
     def _add_view(self, args: dict[str, Any]) -> str:
         self.conn.ensure_connected()
-        app = self.conn.app
         part_doc = self._find_part_document(args.get("part_name"))
         drawing = self._find_active_drawing()
 
         plane = (args.get("plane") or "xy").lower()
         if plane not in _PLANE_VECTORS:
             raise ValueError(f"Unknown plane '{plane}'. Use 'xy', 'yz', or 'zx'.")
-        vx1, vy1, vz1, vx2, vy2, vz2 = _PLANE_VECTORS[plane]
 
         # Resolve every input before touching the sheet, so a bad argument
         # never leaves an empty unconfigured view behind.
@@ -502,39 +532,17 @@ class DraftingTools:
                     drawing.Activate()
                 except Exception:
                     pass
-        angle = args.get("angle")
-
         sheet = drawing.Sheets.ActiveSheet
-        view = sheet.Views.Add(args.get("name") or "Front View")
-
-        gb = view.GenerativeBehavior
-        if target_body is not None:
-            # gb.Document accepts a Body and then draws that body only
-            # (field-validated with a control view on V5R20).
-            gb.Document = target_body
-            source = f"{part_doc.Name} / {body_name}"
-        else:
-            gb.Document = part_doc
-            source = str(part_doc.Name)
-        if face_plane is not None:
-            # SetProjectionPlane takes the two in-plane direction vectors
-            # (normal = V1 x V2), field-corrected and proven on V5R20.
-            gb.SetProjectionPlane(
-                face_plane[3], face_plane[4], face_plane[5],
-                face_plane[6], face_plane[7], face_plane[8],
-            )
-            projection = f"plane of {face_name}"
-        else:
-            gb.DefineFrontView(vx1, vy1, vz1, vx2, vy2, vz2)
-            projection = f"{plane.upper()} projection"
-
-        view.x = args.get("x", 300)
-        view.y = args.get("y", 150)
-        if angle:
-            import math as _math
-
-            view.Angle = _math.radians(angle)
-        gb.Update()
+        # GetPlane gives the origin first. SetProjectionPlane needs only the axes.
+        face = face_plane is not None
+        view = add_model_view(
+            sheet, target_body if target_body is not None else part_doc,
+            args.get("name") or "Front View", face_plane[3:9] if face else _PLANE_VECTORS[plane],
+            projection="face" if face else "front",
+            position=(args.get("x", 300), args.get("y", 150)), angle_deg=args.get("angle", 0),
+        )
+        source = f"{part_doc.Name} / {body_name}" if target_body is not None else str(part_doc.Name)
+        projection = f"plane of {face_name}" if face else f"{plane.upper()} projection"
 
         self.conn.refresh_display()
         return (
